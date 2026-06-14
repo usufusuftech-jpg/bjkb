@@ -1,0 +1,502 @@
+import type {
+  User, Room, Message, Session, LogEntry, AdminSession, SystemState,
+} from "../types";
+
+// ============ In-Memory Store ============
+// All data lives in runtime memory. Reloads reset state (per TRD).
+
+const ADMIN_USERNAME = "ABUUSUF5758";
+const ADMIN_PASSWORD = "admin2024";
+
+interface Store {
+  users: Map<string, User>;
+  rooms: Map<string, Room>;
+  messages: Map<string, Message>;
+  sessions: Map<string, Session>;
+  adminSessions: Map<string, AdminSession>;
+  logs: LogEntry[];
+  system: SystemState;
+  bannedEmails: Set<string>;
+}
+
+const store: Store = {
+  users: new Map(),
+  rooms: new Map(),
+  messages: new Map(),
+  sessions: new Map(),
+  adminSessions: new Map(),
+  logs: [],
+  system: {
+    maintenance: false,
+    shutdown: false,
+    memoryHealth: "healthy",
+    startedAt: Date.now(),
+  },
+  bannedEmails: new Set(),
+};
+
+// ============ Helpers ============
+export const uid = () =>
+  Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+
+export const now = () => Date.now();
+
+// ============ Logging ============
+export function addLog(
+  level: LogEntry["level"],
+  category: string,
+  message: string,
+  actor?: string
+) {
+  const entry: LogEntry = {
+    id: uid(),
+    level,
+    category,
+    message,
+    timestamp: now(),
+    actor,
+  };
+  store.logs.unshift(entry);
+  if (store.logs.length > 500) store.logs.pop();
+  return entry;
+}
+
+// ============ Helpers ============
+export function generateKey(): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let k = "";
+  for (let i = 0; i < 6; i++) k += chars[Math.floor(Math.random() * chars.length)];
+  return k;
+}
+
+// ============ Seed Global Room ============
+const GLOBAL_ROOM_ID = "global";
+if (!store.rooms.has(GLOBAL_ROOM_ID)) {
+  store.rooms.set(GLOBAL_ROOM_ID, {
+    id: GLOBAL_ROOM_ID,
+    name: "🌍 Global Room",
+    ownerId: "system",
+    users: [],
+    createdAt: now(),
+    locked: false,
+    inviteKey: "GLOBAL",
+  });
+  addLog("info", "system", "Global room initialized");
+}
+
+// ============ Users ============
+export function createUser(u: Omit<User, "status" | "lastSeen">): User {
+  const existing = Array.from(store.users.values()).find((x) => x.email === u.email);
+  if (existing) {
+    existing.lastSeen = now();
+    existing.status = "active";
+    existing.picture = u.picture;
+    existing.name = u.name;
+    return existing;
+  }
+  const user: User = { ...u, status: "active", lastSeen: now() };
+  // Auto-assign admin to ABUUSUF5758
+  if (u.name === ADMIN_USERNAME || u.email.startsWith("abuusuf5758")) {
+    user.role = "admin";
+  }
+  store.users.set(user.uid, user);
+  addLog("info", "auth", `User created: ${user.name}`, user.uid);
+  // Auto join global
+  joinRoom(user.uid, GLOBAL_ROOM_ID);
+  return user;
+}
+
+export function getUser(id: string): User | undefined {
+  return store.users.get(id);
+}
+
+export function getAllUsers(): User[] {
+  return Array.from(store.users.values());
+}
+
+// ============ Broadcast Sync Helpers (no emit, no log spam) ============
+export function addForeignMessage(m: Message) {
+  if (!store.messages.has(m.id)) {
+    store.messages.set(m.id, m);
+  }
+}
+
+export function joinRoomSync(roomId: string, userId: string) {
+  const room = store.rooms.get(roomId);
+  if (room && !room.users.includes(userId)) {
+    room.users.push(userId);
+  }
+}
+
+export function leaveRoomSync(roomId: string, userId: string) {
+  const room = store.rooms.get(roomId);
+  if (room) {
+    room.users = room.users.filter((u) => u !== userId);
+  }
+}
+
+export function deleteRoomSync(roomId: string) {
+  store.rooms.delete(roomId);
+}
+
+export function addRoomSync(room: Room) {
+  if (store.rooms.has(room.id)) return;
+  // Merge: if another room has same key, add users to existing instead of duplicating
+  const existing = Array.from(store.rooms.values()).find(
+    (r) => r.inviteKey.toUpperCase() === room.inviteKey.toUpperCase()
+  );
+  if (existing) {
+    room.users.forEach((uid) => {
+      if (!existing.users.includes(uid)) existing.users.push(uid);
+    });
+    return;
+  }
+  store.rooms.set(room.id, room);
+}
+
+export function addUserToRoomSync(roomId: string, userId: string) {
+  const room = store.rooms.get(roomId);
+  if (room && !room.users.includes(userId)) {
+    room.users.push(userId);
+  }
+}
+
+export function setMaintenanceSync(v: boolean) {
+  store.system.maintenance = v;
+}
+
+export function setShutdownSync(v: boolean) {
+  store.system.shutdown = v;
+}
+
+export function banUser(id: string) {
+  const u = store.users.get(id);
+  if (!u) return;
+  u.status = "banned";
+  store.bannedEmails.add(u.email);
+  addLog("admin", "users", `Banned user ${u.name}`, id);
+}
+
+export function unbanUser(id: string) {
+  const u = store.users.get(id);
+  if (!u) return;
+  u.status = "active";
+  store.bannedEmails.delete(u.email);
+  addLog("admin", "users", `Unbanned user ${u.name}`, id);
+}
+
+export function deleteSession(userId: string) {
+  for (const [tok, s] of store.sessions.entries()) {
+    if (s.uid === userId) store.sessions.delete(tok);
+  }
+  addLog("admin", "sessions", `Sessions destroyed for user ${userId}`);
+}
+
+// ============ Sessions ============
+export function createSession(userId: string): Session {
+  const session: Session = {
+    token: uid() + uid(),
+    uid: userId,
+    createdAt: now(),
+    lastActive: now(),
+    ip: "127.0.0.1",
+  };
+  store.sessions.set(session.token, session);
+  return session;
+}
+
+export function validateSession(token: string): User | null {
+  const s = store.sessions.get(token);
+  if (!s) return null;
+  const user = store.users.get(s.uid);
+  if (!user || user.status === "banned") return null;
+  s.lastActive = now();
+  return user;
+}
+
+export function getAllSessions(): Session[] {
+  return Array.from(store.sessions.values());
+}
+
+// ============ Rooms ============
+export function getAllRooms(): Room[] {
+  return Array.from(store.rooms.values());
+}
+
+export function getRoom(id: string): Room | undefined {
+  return store.rooms.get(id);
+}
+
+export function createRoom(name: string, ownerId: string, customKey?: string): Room {
+  let key = customKey || generateKey();
+  // Ensure uniqueness
+  while (Array.from(store.rooms.values()).some((r) => r.inviteKey === key)) {
+    key = generateKey();
+  }
+  const room: Room = {
+    id: uid(),
+    name,
+    ownerId,
+    users: [ownerId],
+    createdAt: now(),
+    locked: false,
+    inviteKey: key,
+  };
+  store.rooms.set(room.id, room);
+  addLog("info", "rooms", `Room "${name}" created with key ${key}`, ownerId);
+  return room;
+}
+
+/** Find a room by its invite key and join it. Creates room if key not found. */
+export function joinByKey(userId: string, key: string): Room {
+  const normKey = key.toUpperCase().trim();
+  const room = Array.from(store.rooms.values()).find(
+    (r) => r.inviteKey.toUpperCase() === normKey
+  );
+  if (room) {
+    if (!room.locked && !room.users.includes(userId)) {
+      room.users.push(userId);
+      addLog("info", "rooms", `User ${userId} joined room "${room.name}" via key ${key}`);
+    }
+    return room;
+  }
+  // Auto-create room with this key so both users land in the same room
+  const newRoom: Room = {
+    id: uid(),
+    name: `Room-${normKey.slice(0, 6)}`,
+    ownerId: userId,
+    users: [userId],
+    createdAt: now(),
+    locked: false,
+    inviteKey: normKey,
+  };
+  store.rooms.set(newRoom.id, newRoom);
+  addLog("info", "rooms", `Room auto-created with key ${normKey}`, userId);
+  return newRoom;
+}
+
+export function joinRoom(userId: string, roomId: string): boolean {
+  const room = store.rooms.get(roomId);
+  if (!room) return false;
+  if (room.locked) return false;
+  if (!room.users.includes(userId)) {
+    room.users.push(userId);
+    addLog("info", "rooms", `User ${userId} joined room "${room.name}"`);
+  }
+  return true;
+}
+
+export function leaveRoom(userId: string, roomId: string) {
+  const room = store.rooms.get(roomId);
+  if (!room) return;
+  room.users = room.users.filter((u) => u !== userId);
+}
+
+export function lockRoom(roomId: string, locked: boolean) {
+  const room = store.rooms.get(roomId);
+  if (!room) return;
+  room.locked = locked;
+}
+
+export function deleteRoom(roomId: string) {
+  if (roomId === GLOBAL_ROOM_ID) return;
+  store.rooms.delete(roomId);
+  addLog("admin", "rooms", `Room deleted: ${roomId}`);
+}
+
+/**
+ * Create or return an existing 1-to-1 DM room between two users.
+ * DMs are private rooms with exactly 2 members, flagged by name pattern.
+ */
+export function getOrCreateDM(userA: string, userB: string): string {
+  // Normalize pair order for consistency
+  const [a, b] = userA < userB ? [userA, userB] : [userB, userA];
+  const tag = `dm:${a}:${b}`;
+
+  for (const r of store.rooms.values()) {
+    if (r.name === tag && r.users.length === 2) {
+      return r.id;
+    }
+  }
+
+  const room: Room = {
+    id: uid(),
+    name: tag,
+    ownerId: "dm",
+    users: [a, b],
+    createdAt: now(),
+    locked: false,
+    inviteKey: `DM-${generateKey()}`,
+  };
+  store.rooms.set(room.id, room);
+  addLog("info", "rooms", `DM created between ${a} and ${b}`);
+  return room.id;
+}
+
+export function isDM(room: Room): boolean {
+  return room.name.startsWith("dm:") && room.ownerId === "dm";
+}
+
+// ============ Messages ============
+export function addMessage(m: Omit<Message, "id" | "timestamp">): Message {
+  const msg: Message = { ...m, id: uid(), timestamp: now() } as Message;
+  store.messages.set(msg.id, msg);
+  // Cap memory
+  if (store.messages.size > 2000) {
+    const oldest = Array.from(store.messages.values())
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .slice(0, 200);
+    oldest.forEach((mm) => store.messages.delete(mm.id));
+  }
+  return msg;
+}
+
+export function getRoomMessages(roomId: string): Message[] {
+  return Array.from(store.messages.values())
+    .filter((m) => m.roomId === roomId)
+    .sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export function getAllMessages(): Message[] {
+  return Array.from(store.messages.values()).sort(
+    (a, b) => a.timestamp - b.timestamp
+  );
+}
+
+export function deleteMessage(id: string) {
+  store.messages.delete(id);
+}
+
+export function wipeRoomMessages(roomId: string) {
+  for (const [id, m] of store.messages.entries()) {
+    if (m.roomId === roomId) store.messages.delete(id);
+  }
+}
+
+export function wipeAllMessages() {
+  store.messages.clear();
+  addLog("admin", "system", "Global message wipe executed");
+}
+
+// ============ Admin ============
+export function authenticateAdmin(
+  username: string,
+  password: string
+): AdminSession | null {
+  if (username !== ADMIN_USERNAME) {
+    addLog("warn", "auth", `Failed admin login attempt for "${username}"`);
+    return null;
+  }
+  if (password !== ADMIN_PASSWORD) {
+    addLog("warn", "auth", `Failed admin login attempt for "${username}"`);
+    return null;
+  }
+  const session: AdminSession = {
+    token: uid() + uid() + uid(),
+    username,
+    createdAt: now(),
+    ip: "127.0.0.1",
+  };
+  store.adminSessions.set(session.token, session);
+  addLog("admin", "auth", `Admin login: ${username}`);
+  return session;
+}
+
+export function validateAdmin(token: string): AdminSession | null {
+  const s = store.adminSessions.get(token);
+  return s || null;
+}
+
+export function logoutAdmin(token: string) {
+  store.adminSessions.delete(token);
+}
+
+export function getAllAdminSessions(): AdminSession[] {
+  return Array.from(store.adminSessions.values());
+}
+
+export function deleteSessionByToken(token: string) {
+  store.sessions.delete(token);
+}
+
+export function deleteRoomDirect(roomId: string) {
+  store.rooms.delete(roomId);
+}
+
+// ============ System ============
+export function getSystemState(): SystemState {
+  return store.system;
+}
+
+export function setMaintenance(v: boolean) {
+  store.system.maintenance = v;
+  addLog("admin", "system", `Maintenance mode: ${v ? "ON" : "OFF"}`);
+}
+
+export function setShutdown(v: boolean) {
+  store.system.shutdown = v;
+  addLog("admin", "system", `Shutdown mode: ${v ? "ON" : "OFF"}`);
+}
+
+export function resetMemory() {
+  store.users.clear();
+  store.messages.clear();
+  store.sessions.clear();
+  store.adminSessions.clear();
+  // Re-seed global room
+  store.rooms.clear();
+  store.rooms.set(GLOBAL_ROOM_ID, {
+    id: GLOBAL_ROOM_ID,
+    name: "🌍 Global Room",
+    ownerId: "system",
+    users: [],
+    createdAt: now(),
+    locked: false,
+    inviteKey: "GLOBAL",
+  });
+  store.logs = [];
+  addLog("admin", "system", "Full system memory reset");
+}
+
+export function getLogs(): LogEntry[] {
+  return [...store.logs];
+}
+
+export function clearLogs() {
+  store.logs = [];
+  addLog("admin", "system", "Logs cleared");
+}
+
+export function getMemoryStats() {
+  return {
+    users: store.users.size,
+    rooms: store.rooms.size,
+    messages: store.messages.size,
+    sessions: store.sessions.size,
+    adminSessions: store.adminSessions.size,
+    logs: store.logs.length,
+    uptime: now() - store.system.startedAt,
+    health: store.system.memoryHealth,
+  };
+}
+
+// ============ Auto cleanup ============
+setInterval(() => {
+  const day = 24 * 60 * 60 * 1000;
+  const cutoff = now() - day;
+  for (const [id, m] of store.messages.entries()) {
+    if (m.timestamp < cutoff) store.messages.delete(id);
+  }
+  // Empty rooms older than 7 days (skip global)
+  const week = 7 * day;
+  for (const [id, r] of store.rooms.entries()) {
+    if (id === GLOBAL_ROOM_ID) continue;
+    if (r.users.length === 0 && now() - r.createdAt > week) {
+      store.rooms.delete(id);
+    }
+  }
+  // Inactive sessions
+  for (const [tok, s] of store.sessions.entries()) {
+    if (now() - s.lastActive > 6 * 60 * 60 * 1000) store.sessions.delete(tok);
+  }
+}, 60_000);
